@@ -209,14 +209,12 @@ class HydraNoInProj(nn.Module):
         assert RMSNormGated is not None
         self.norm = RMSNormGated(self.d_inner, eps=1e-5, norm_before_gate=True, **factory_kwargs)
 
-
     def forward(self, zxbcdt, seq_idx=None):
         """
         u: (B, L, D)
         Returns: same shape as u
         """
         batch, seqlen, d_in = zxbcdt.shape
-
 
         A = -torch.exp(self.A_log.float())  # (nheads) or (d_inner, d_state)
         initial_states = repeat(self.init_states, "... -> b ...", b=2 * batch) if self.learnable_init_states else None
@@ -344,31 +342,15 @@ class AttentionBranch(nn.Module):
             # precompile the attention mask for efficiency purposes
             self.create_block_mask = create_block_mask
 
-            # TODO Switch this for bidirectional sliding window
-            # def bidir_sliding_window(b, h, q_idx, kv_idx):
-            #    return abs(q_idx - kv_idx) <= self.attention_window_size
-
-            def sliding_window(b, h, q_idx, kv_idx):
-                return q_idx - kv_idx <= self.attention_window_size
-
-            # TODO remove this to get a full attn matrix
-            # def full_mask(b, h, q_idx, kv_idx):
-            #  return True
-
-            # create a causal sliding window attention mask
-            def causal_mask(b, h, q_idx, kv_idx):
-                return q_idx >= kv_idx
-
-            attn_mask = and_masks(causal_mask, sliding_window)
+            def bidir_sliding_window(b, h, q_idx, kv_idx):
+                return abs(q_idx - kv_idx) <= self.attention_window_size
 
             # create a mask that only selects the first n tokens to be always attendable
             def prefix_mask(b, h, q_idx, kv_idx):
                 return kv_idx < self.num_meta_tokens
 
-            register_mask = and_masks(causal_mask, prefix_mask)
-
-            # combine the causal mask with the meta token mask
-            self.attn_mask = or_masks(attn_mask, register_mask)  # real mask we use
+            # combine the bidirectional sliding window with the meta token mask
+            self.attn_mask = or_masks(bidir_sliding_window, prefix_mask)  # real mask we use
 
             qk_length = self.seq_length + self.num_meta_tokens
 
@@ -471,6 +453,9 @@ class HymbaBlock(nn.Module):
         factory_kwargs = {"device": device, "dtype": dtype}
         super().__init__()
 
+        self.debug_attention_win_size = attention_window_size
+        self.debug_mod_attn_mask = modify_attention_mask
+
         self.hidden_size = hidden_size
         self.dim_expansion_factor = dim_expansion_factor
         self.hydra_headdim = hydra_headdim
@@ -483,7 +468,6 @@ class HymbaBlock(nn.Module):
         # this is the dimension used inside the hymba block
         self.dimension_inner = int(self.dim_expansion_factor * self.hidden_size)
 
-
         self.num_attention_heads = num_attention_heads
         self.num_key_value_heads = num_key_value_heads
         self.attention_head_size = int(self.dimension_inner / self.num_attention_heads)
@@ -494,7 +478,8 @@ class HymbaBlock(nn.Module):
 
         self.n_hydra_heads = self.dimension_inner // self.hydra_headdim
 
-        self.hydra_latent_dim = 2 * self.dimension_inner + 2 * (2 * self.ngroups * self.ssm_state_size) + 2 * self.n_hydra_heads # these are [z, x, B, C, dt] for hydra
+        self.hydra_latent_dim = 2 * self.dimension_inner + 2 * (
+                    2 * self.ngroups * self.ssm_state_size) + 2 * self.n_hydra_heads  # these are [z, x, B, C, dt] for hydra
 
         # config merging 
         self.pre_avg_layernorm1 = HymbaRMSNorm(self.dimension_inner)
@@ -507,10 +492,10 @@ class HymbaBlock(nn.Module):
         self.self_attn = AttentionBranch(self.num_attention_heads, self.num_key_value_heads, self.attention_head_size, attention_window_size,
                                          modify_attention_mask, num_meta_tokens, seq_length, use_positional_embedding, rope_base)
         self.hydra = HydraNoInProj(
-            d_model =self.hidden_size,
+            d_model=self.hidden_size,
             d_state=self.ssm_state_size,
             d_conv=self.conv_kernel_size,
-            expand= self.dim_expansion_factor,
+            expand=self.dim_expansion_factor,
             headdim=self.hydra_headdim,
             ngroups=self.ngroups,
             dt_min=self.dt_min,
@@ -527,11 +512,10 @@ class HymbaBlock(nn.Module):
         attn_states, hydra_states = projected_states.tensor_split((self.attn_latent_dim,), dim=2)
 
         # attn branch's query, key, value and mamba branch's x
-        query_states, key_states, value_states,residual_state = attn_states.tensor_split(
+        query_states, key_states, value_states, residual_state = attn_states.tensor_split(
             (self.dimension_inner, self.dimension_inner + self.attention_head_size * self.num_key_value_heads,
              self.dimension_inner + self.attention_head_size * self.num_key_value_heads * 2), dim=2)
         assert residual_state.size() == (batch_size, seq_len, 0)
-
 
         attn_outputs = self.self_attn(
             query_states=query_states,
@@ -552,7 +536,12 @@ class HymbaBlock(nn.Module):
 
 if __name__ == "__main__":
     # test the model
-    layer = HymbaBlock().to(torch.bfloat16).to("cuda")
-    input = torch.randn(256, 10, 768).to(torch.bfloat16).to("cuda")
+    layer = HymbaBlock(
+        modify_attention_mask=False,
+        num_meta_tokens=4,
+        attention_window_size=10,
+        seq_length=8188
+    ).to(torch.bfloat16).to("cuda")
+    input = torch.randn(20, 8192, 768).to(torch.bfloat16).to("cuda")
     output = layer(input)
     print(output.shape)

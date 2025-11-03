@@ -1,7 +1,8 @@
 import torch
 from torch import nn
 from transformers.activations import ACT2FN
-from barebones_hymba_block import HymbaBlock, HymbaRMSNorm
+from hymba_bidir_block import HymbaBlock, HymbaRMSNorm
+from model_config import HymbaConfig
 
 
 class HymbaMLP(nn.Module):
@@ -33,12 +34,11 @@ class SimplifiedHymbaDecoder(nn.Module):
     def __init__(self, config, is_global=False, modify_attention_mask=False):
         super().__init__()
         self.hymba_block = HymbaBlock(
-            mamba_expand=config.mamba_expand,
+            dim_expansion_factor=config.mamba_expand,
             hidden_size=config.hidden_size,
             num_attention_heads=config.num_attention_heads,
             num_key_value_heads=config.num_key_value_heads,
             conv_kernel_size=config.conv_kernel_size,
-            time_step_rank=config.time_step_rank,
             ssm_state_size=config.ssm_state_size,
             attention_window_size=None if is_global else config.attention_window_size,
             modify_attention_mask=modify_attention_mask,
@@ -69,34 +69,12 @@ class SimplifiedHymbaDecoder(nn.Module):
         return hidden_states
 
 
-class HymbaConfig:
-    num_layers = 32
-    global_layer_list = [5,11,18,25,31]
-    hidden_size = 1536
-    vocab_size = 151936
-    num_meta_tokens = 256
-    mamba_expand = 2
-    num_attention_heads = 12
-    num_key_value_heads = 2
-    conv_kernel_size = 3
-    time_step_rank = 8
-    ssm_state_size = 16
-    attention_window_size = 2048
-    mlp_hidden_act = "silu"
-    intermediate_size = 4608
-    modify_attention_mask = True # set this to False if you want to use flashattention for simplicity
-    seq_length = 4096
-    use_positional_embedding = True
-    rope_base = 10000
-
-
-
-
 class SimplifiedHymba(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = []
+        self.config = config
         for layer_idx in range(config.num_layers):
             self.layers.append(SimplifiedHymbaDecoder(config, is_global=layer_idx in config.global_layer_list, modify_attention_mask=config.modify_attention_mask and layer_idx not in config.global_layer_list))
 
@@ -112,8 +90,51 @@ class SimplifiedHymba(nn.Module):
             hidden_states = layer(hidden_states)
 
         # remove meta tokens before returning
-        hidden_states = hidden_states[:, config.num_meta_tokens:]
+        hidden_states = hidden_states[:, self.config.num_meta_tokens:]
         return hidden_states
+
+from torch import nn
+from transformers.modeling_outputs import MaskedLMOutput
+from transformers import PreTrainedModel
+
+class HymbaForMaskedLM(PreTrainedModel):
+    config_class = HymbaConfig  # so Trainer knows your config
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.config = config
+        self.backbone = SimplifiedHymba(config)
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+
+
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        labels=None,
+        **kwargs,
+    ):
+        # [batch, seq] -> embeddings
+        hidden_states = self.backbone.embed_tokens(input_ids)
+
+        # run backbone
+        hidden_states = self.backbone(hidden_states)
+
+        # prediction logits [batch, seq, vocab]
+        logits = self.lm_head(hidden_states)
+
+        loss = None
+        if labels is not None:
+            loss_fct = nn.CrossEntropyLoss(ignore_index=-100)
+            loss = loss_fct(logits.view(-1, self.config.vocab_size), labels.view(-1))
+
+        return MaskedLMOutput(
+            loss=loss,
+            logits=logits,
+            hidden_states=hidden_states,
+            attentions=None,
+        )
+
 
 
 if __name__ == "__main__":
@@ -122,7 +143,7 @@ if __name__ == "__main__":
     print(model)
 
     bsz = 1
-    seq_len = 4096
+    seq_len = 2048
     input_tensor = torch.randn(bsz, seq_len, config.hidden_size).to("cuda").to(torch.bfloat16)
 
     output = model(input_tensor)
